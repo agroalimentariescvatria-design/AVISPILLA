@@ -317,7 +317,7 @@ code{font-size:12px;word-break:break-all;background:#efe6d2;padding:2px 4px;bord
 // Pega aquí la URL completa del despliegue de Apps Script (termina en /exec).
 // Si la dejas vacía, la app pedirá la URL en Ajustes (⚙).
 const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwISxd7u9kcKggaLo1GqfWBItOZ-qpF1vSsRyw6Jt8pxSXfO1-cqJjwYfRwxS9Q_ibBBA/exec';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const MIN_AVISPILLA = 10;
 const TOTAL_EMER = 20;   // nº fijo de almendras en el seguimiento de emergencia
 const ESTADIOS = [
@@ -370,16 +370,40 @@ async function comprimir(file, max = 1600, q = 0.75){
 /* ===================== BASE DE DATOS LOCAL (IndexedDB) ===================== */
 const DB = {
   db: null,
-  open(){ return new Promise((res, rej) => {
-    const r = indexedDB.open('avispilla-vigial', 1);
-    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('registros', {keyPath:'id'}); d.createObjectStore('kv'); };
-    r.onsuccess = () => { this.db = r.result; res(); }; r.onerror = () => rej(r.error);
-  });},
-  tx(store, mode, fn){ return new Promise((res, rej) => {
+  abriendo: null,
+  open(){
+    if (this.abriendo) return this.abriendo;
+    this.abriendo = new Promise((res, rej) => {
+      const lim = setTimeout(() => rej(new Error('el almacén del móvil no responde. Cierra la app y vuelve a abrirla')), 8000);
+      const r = indexedDB.open('avispilla-vigial', 1);
+      r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('registros', {keyPath:'id'}); d.createObjectStore('kv'); };
+      r.onsuccess = () => {
+        clearTimeout(lim); const d = r.result; this.db = d;
+        d.onclose = () => { if (this.db === d) this.db = null; };
+        d.onversionchange = () => { d.close(); if (this.db === d) this.db = null; };
+        res();
+      };
+      r.onerror = () => { clearTimeout(lim); rej(r.error); };
+    }).finally(() => { this.abriendo = null; });
+    return this.abriendo;
+  },
+  tx1(store, mode, fn){ return new Promise((res, rej) => {
     const t = this.db.transaction(store, mode); const rq = fn(t.objectStore(store)); let out;
     if (rq) rq.onsuccess = () => { out = rq.result; };
     t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
   });},
+  // iOS cierra la conexión cuando la app pasa a segundo plano: si falla, se vuelve a abrir y se reintenta.
+  async tx(store, mode, fn){
+    if (!this.db) await this.open();
+    const usada = this.db;
+    try{ return await this.tx1(store, mode, fn); }
+    catch(e){
+      if (e && ['QuotaExceededError', 'DataError', 'DataCloneError', 'ConstraintError'].includes(e.name)) throw e;
+      if (this.db === usada){ try{ usada.close(); }catch(e2){} this.db = null; }
+      if (!this.db) await this.open();
+      return this.tx1(store, mode, fn);
+    }
+  },
   put(store, val, key){ return this.tx(store, 'readwrite', s => key === undefined ? s.put(val) : s.put(val, key)); },
   get(store, key){ return this.tx(store, 'readonly', s => s.get(key)); },
   all(store){ return this.tx(store, 'readonly', s => s.getAll()); },
